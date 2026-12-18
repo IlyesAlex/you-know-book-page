@@ -18,6 +18,7 @@ import {
 } from '@chakra-ui/react'
 import { FaChevronLeft, FaChevronRight, FaTimes } from 'react-icons/fa'
 import { format } from 'date-fns'
+import { pollSession } from '../api/polls'
 import { supabase } from '../api/supabaseClient'
 import MeetingTime from '../components/Dashboard/MeetingTime'
 import PollResults from '../components/Dashboard/PollResults'
@@ -44,7 +45,10 @@ export default function Admin() {
   const [openPoll, setOpenPoll] = useState(null)
   const [voteSuccess, setVoteSuccess] = useState('')
   const [voteError, setVoteError] = useState('')
-  const [stopSuccess, setStopSuccess] = useState('')
+  const [workflowBusy, setWorkflowBusy] = useState(false)
+  const [meetingError, setMeetingError] = useState('')
+  const [attendance, setAttendance] = useState(null)
+  const [members, setMembers] = useState([])
   const [stopError, setStopError] = useState('')
 
   // History‐view UI
@@ -84,7 +88,10 @@ export default function Admin() {
   const fetchMeetings = useCallback(async () => {
     const { data, error } = await supabase
       .from('meetings')
-      .select('id, location, date, time, is_active, books(id, author, title)')
+      .select('id, location, date, time, is_active, attendees, books(id, author, title)')
+      .order('date', { ascending: false })
+      .order('time', { ascending: false })
+      .order('id', { ascending: false })
     if (!error && data) {
       setMeetings(data);
       // grab all the book-IDs in use
@@ -140,20 +147,26 @@ export default function Admin() {
 
   // Load any open poll (pick the newest if multiple exist by accident)
   useEffect(() => {
+    if (workflowBusy) return
+    let cancelled = false
     async function loadOpenPoll() {
       const { data, error } = await supabase
         .from('polls')
-        .select('id, round, tally, past_meeting_id, winner, created_at')
+        .select('id, round, tally, past_meeting_id, winner, created_at, session_id')
         .eq('status', 'open')
         .order('created_at', { ascending: false })
         .limit(1)
-        .single()
+        .maybeSingle()
 
-      if (!error && data) setOpenPoll(data)
-      else setOpenPoll(null)
+      if (!cancelled && !error) setOpenPoll(data)
     }
     loadOpenPoll()
-  }, [])
+    const timer = setInterval(loadOpenPoll, 3000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [workflowBusy])
 
 
   // Book select helper
@@ -232,7 +245,7 @@ export default function Admin() {
     const openPollIds = (openPolls || []).map(p => p.id)
 
     if (openPollIds.length) {
-      const { error: closeErr } = await supabase
+      const { data: closed, error: closeErr } = await supabase
         .from('polls')
         .update({
           status: 'complete',
@@ -240,9 +253,11 @@ export default function Admin() {
           tally: {},
         })
         .in('id', openPollIds)
+        .eq('status', 'open')
+        .select('id')
 
-      if (closeErr) {
-        setErrorMsg('❌ A nyitott szavazás lezárása sikertelen: ' + closeErr.message)
+      if (closeErr || !closed?.length) {
+        setErrorMsg('❌ A nyitott szavazás lezárása sikertelen: ' + (closeErr?.message || ''))
         return
       }
     } else {
@@ -278,12 +293,16 @@ export default function Admin() {
       setVoteError('❌ Nincs korábbi esemény')
       return
     }
+    if (openPoll || workflowBusy || upcoming.length || !past[0].attendees?.length) return
+    setWorkflowBusy(true)
+    setStopError('')
     const lastPastId = past[0].id
     const { data, error } = await supabase
       .from('polls')
-      .insert([{ past_meeting_id: lastPastId, status:'open' }])
-      .select('id, round, tally, past_meeting_id')
+      .insert([{ past_meeting_id: lastPastId, status: 'open', round: 1, session_id: crypto.randomUUID() }])
+      .select('id, round, tally, past_meeting_id, session_id')
       .single()
+    setWorkflowBusy(false)
     if (error) setVoteError('❌ ' + error.message)
     else {
       setVoteSuccess('✅ Szavazás indítva!')
@@ -293,16 +312,27 @@ export default function Admin() {
 
   // Stop voting
   async function handleStopVoting() {
-    setStopSuccess(''); setStopError('')
+    if (!openPoll || workflowBusy) return
+    setWorkflowBusy(true)
+    setStopError('')
     const { error } = await supabase
       .from('polls')
-      .update({ status:'complete' })
-      .eq('status','open')
-    if (error) setStopError('❌ Szavazás leállítása sikertelen: ' + error.message)
-    else {
-      setStopSuccess('✅ Szavazás leállítva.')
-      setOpenPoll(null)
+      .update({ status: 'interrupted' })
+      .eq('id', openPoll.id)
+      .eq('status', 'open')
+      .select('id')
+      .single()
+    setWorkflowBusy(false)
+    if (error) {
+      setStopError('❌ Szavazás leállítása sikertelen: ' + error.message)
+      return
     }
+    setOpenPoll(null)
+    setShowResults(false)
+    setFinalResult(null)
+    setSelectedBooks([])
+    setVoteSuccess('')
+    setVoteError('')
   }
 
   // Date‐selection controls
@@ -397,27 +427,56 @@ export default function Admin() {
   const nextUpcoming = () => upcomingIndex < upcoming.length - 1 && setUpcomingIndex(upcomingIndex + 1)
   const prevPast = () => pastIndex < past.length - 1 && setPastIndex(pastIndex + 1)
   const nextPast = () => pastIndex > 0 && setPastIndex(pastIndex - 1)
-  const completeMeeting = async id => {
-    await supabase.from('meetings').update({ is_active:false }).eq('id',id)
-    fetchMeetings(); setUpcomingIndex(0); setPastIndex(0)
-  }
-  const revertMeeting = async id => {
-    await supabase.from('meetings').update({ is_active:true }).eq('id',id)
-    fetchMeetings(); setUpcomingIndex(0); setPastIndex(0)
+  const editAttendance = async meeting => {
+    const { data, error } = await supabase.from('users')
+      .select('id, display_name').order('display_name')
+    if (error) setMeetingError(error.message)
+    else {
+      setMembers(data || [])
+      setAttendance({ id: meeting.id, ids: meeting.attendees || [] })
+    }
   }
 
-  const today0 = new Date().setHours(0,0,0,0)
+  const changeMeeting = async (meeting, reopen) => {
+    if (workflowBusy || (reopen && openPoll)) return
+    setWorkflowBusy(true)
+    setMeetingError('')
+    const updates = { is_active: reopen }
+    if (!reopen && attendance?.id === meeting.id) updates.attendees = attendance.ids
+    const { error } = await supabase.from('meetings')
+      .update(updates)
+      .eq('id', meeting.id)
+      .eq('is_active', !reopen)
+      .select('id')
+      .single()
+
+    if (error) {
+      setMeetingError(error.message)
+    } else {
+      await fetchMeetings()
+      setUpcomingIndex(0)
+      setPastIndex(0)
+      setAttendance(null)
+      if (reopen) await editAttendance(meeting)
+    }
+    setWorkflowBusy(false)
+  }
 
   // Finalizer for PollResults
   async function finalizeRound() {
     try {
-      if (!openPoll) return;
+      if (!openPoll || workflowBusy) return;
+      setWorkflowBusy(true);
 
       // 1) Close the current poll row first (no winner yet)
-      await supabase
+      const { error: closeError } = await supabase
         .from('polls')
         .update({ status: 'complete' })
-        .eq('id', openPoll.id);
+        .eq('id', openPoll.id)
+        .eq('status', 'open')
+        .select('id')
+        .single();
+      if (closeError) throw closeError;
 
       // 2) Read the row we just closed
       const { data: cur, error: curErr } = await supabase
@@ -428,12 +487,12 @@ export default function Admin() {
       if (curErr) throw curErr;
 
       // 3) Pull completed rounds for this meeting up to this round (newest first)
-      const { data: rowsRaw, error: rowsErr } = await supabase
+      const { data: rowsRaw, error: rowsErr } = await pollSession(supabase
         .from('polls')
         .select('id, winner, tally, created_at, round')
         .eq('past_meeting_id', cur.past_meeting_id)
         .lte('round', cur.round)
-        .eq('status', 'complete')
+        .eq('status', 'complete'), openPoll.session_id)
         .order('created_at', { ascending: false });
       if (rowsErr) throw rowsErr;
 
@@ -481,12 +540,13 @@ export default function Admin() {
         await supabase.from('polls').insert([{
           past_meeting_id: cur.past_meeting_id,
           round: (cur.round || 1) + 1,
+          session_id: openPoll.session_id,
           status: 'open',
           tally: {}
         }]);
         const { data: nextOpen } = await supabase
           .from('polls')
-          .select('id, round, tally, past_meeting_id, winner, created_at')
+          .select('id, round, tally, past_meeting_id, winner, created_at, session_id')
           .eq('status', 'open')
           .order('created_at', { ascending: false })
           .limit(1)
@@ -546,6 +606,7 @@ export default function Admin() {
         await supabase.from('polls').insert([{
           past_meeting_id: cur.past_meeting_id,
           round: (cur.round || 1) + 1,
+          session_id: openPoll.session_id,
           status: 'open',
           tally: {}
         }]);
@@ -554,7 +615,7 @@ export default function Admin() {
       // 9) Refresh UI
       const { data: nextOpen } = await supabase
         .from('polls')
-        .select('id, round, tally, past_meeting_id, winner, created_at')
+        .select('id, round, tally, past_meeting_id, winner, created_at, session_id')
         .eq('status', 'open')
         .order('created_at', { ascending: false })
         .limit(1)
@@ -566,6 +627,8 @@ export default function Admin() {
     } catch (err) {
       setShowResults(true);
       console.error('finalizeRound error:', err);
+    } finally {
+      setWorkflowBusy(false);
     }
   }
 
@@ -604,11 +667,11 @@ export default function Admin() {
           {finalResult && (
             <Flex justify="center" mt={6}>
               {finalResult.type === 'winner' ? (
-                <Button colorScheme="green" onClick={() => finalizeRound(finalResult)}>
+                <Button colorScheme="green" disabled={workflowBusy} onClick={finalizeRound}>
                   Megvan a győztes!
                 </Button>
               ) : (
-                <Button colorScheme="orange" onClick={() => finalizeRound(finalResult)}>
+                <Button colorScheme="orange" disabled={workflowBusy} onClick={finalizeRound}>
                   Szavazzunk még egyszer!
                 </Button>
               )}
@@ -654,7 +717,7 @@ export default function Admin() {
         <Button colorScheme="blue" onClick={handleSubmit}>
           Esemény elkészítése
         </Button>
-        <Button variant="outline" colorScheme="teal" onClick={handleForceUpcomingBook}>
+        <Button variant="outline" colorScheme="teal" disabled={workflowBusy} onClick={handleForceUpcomingBook}>
           Következő könyv kijelölése
         </Button>
         {success && <Text color="green.500">{success}</Text>}
@@ -691,14 +754,35 @@ export default function Admin() {
             <Text fontSize="sm" color="gray.600">
               Helyszín: {upcoming[upcomingIndex].location}
             </Text>
+            {attendance?.id === upcoming[upcomingIndex].id ? (
+              <fieldset disabled={workflowBusy}>
+                <legend>A szavazás résztvevői</legend>
+                {[...members, ...attendance.ids.filter(id => !members.some(member => member.id === id))
+                  .map(id => ({ id, display_name: id }))].map(member => (
+                  <Box as="label" display="block" key={member.id}>
+                    <input type="checkbox" checked={attendance.ids.includes(member.id)}
+                      onChange={event => {
+                        const checked = event.target.checked
+                        setAttendance(current => ({
+                          ...current,
+                          ids: checked ? [...current.ids, member.id] : current.ids.filter(id => id !== member.id),
+                        }))
+                      }} />{' '}{member.display_name}
+                  </Box>
+                ))}
+              </fieldset>
+            ) : (
+              <Button mt={3} mr={2} size="sm" variant="outline" disabled={workflowBusy}
+                onClick={() => editAttendance(upcoming[upcomingIndex])}>
+                Résztvevők szerkesztése
+              </Button>
+            )}
             <Button
-              position="absolute"
-              right="16px"
-              top="50%"
-              transform="translateY(-50%)"
+              mt={3}
               size="sm"
               colorScheme="red"
-              onClick={() => completeMeeting(upcoming[upcomingIndex].id)}
+              disabled={workflowBusy}
+              onClick={() => changeMeeting(upcoming[upcomingIndex], false)}
             >
               Esemény lezárása
             </Button>
@@ -718,13 +802,16 @@ export default function Admin() {
       )}
 
       {/* Voting Controls */}
-      {upcoming.length === 0 && (
+      {(upcoming.length === 0 || openPoll) && (
         <Box textAlign="center" mt={6}>
           {!openPoll ? (
             <>
-              <Button colorScheme="teal" onClick={handleStartVote}>
+              <Button colorScheme="teal" disabled={workflowBusy || !past.length || !past[0].attendees?.length} onClick={handleStartVote}>
                 Szavazás indítása
               </Button>
+              {past.length > 0 && !past[0].attendees?.length && (
+                <Text mt={2}>A szavazáshoz adj résztvevőket az utolsó eseményhez.</Text>
+              )}
               {voteSuccess && <Text color="green.500" mt={2}>{voteSuccess}</Text>}
               {voteError   && <Text color="red.500"   mt={2}>{voteError}</Text>}
             </>
@@ -742,7 +829,7 @@ export default function Admin() {
               )}
 
               <HStack justify="center" spacing={4}>
-                <Button variant="subtle" colorPalette="gray" onClick={handleStopVoting}>
+                <Button variant="subtle" colorPalette="gray" disabled={workflowBusy} onClick={handleStopVoting}>
                   Szavazás leállítása
                 </Button>
                 {/* Only show "Eredményhirdetés" once tally exists */}
@@ -753,7 +840,6 @@ export default function Admin() {
                 )}
               </HStack>
 
-              {stopSuccess && <Text color="green.500" mt={2}>{stopSuccess}</Text>}
               {stopError   && <Text color="red.500"   mt={2}>{stopError}</Text>}
             </>
           )}
@@ -830,6 +916,8 @@ export default function Admin() {
         </Box>
       )}
 
+      {meetingError && <Text role="alert" color="red.500" mt={4}>{meetingError}</Text>}
+
       {/* Past Meetings carousel */}
       <Heading size="md" mt={8} mb={4}>Korábbi események</Heading>
       {past.length > 0 ? (
@@ -860,7 +948,7 @@ export default function Admin() {
             <Text fontSize="sm" color="gray.600">
               Helyszín: {past[pastIndex].location}
             </Text>
-            {new Date(past[pastIndex].date).setHours(0,0,0,0) > today0 && (
+            {pastIndex === 0 && (
               <Button
                 position="absolute"
                 right="16px"
@@ -868,9 +956,10 @@ export default function Admin() {
                 transform="translateY(-50%)"
                 size="sm"
                 colorScheme="green"
-                onClick={() => revertMeeting(past[pastIndex].id)}
+                disabled={workflowBusy || !!openPoll}
+                onClick={() => changeMeeting(past[pastIndex], true)}
               >
-                Visszaállít
+                Esemény újranyitása
               </Button>
             )}
           </Box>

@@ -33,13 +33,13 @@ import {
   FaSortAmountUp,
   FaSortAmountDown
 } from 'react-icons/fa'
+import { pollSession } from '../../api/polls'
 import { supabase } from '../../api/supabaseClient'
 import { useAuth } from '../../context/AuthContext'
 import BookDetailModal from '../../components/Books/BookDetailModal'
 
 export default function Voting({ onClose, onVoted }) {
   const { user } = useAuth()
-  const displayName = user.user_metadata?.display_name || ''
 
   const TIE_SENTINEL = 'all tie'
 
@@ -87,7 +87,7 @@ export default function Voting({ onClose, onVoted }) {
   async function fetchLatestOpenPoll(pastMeetingId) {
     const { data, error } = await supabase
       .from('polls')
-      .select('id, round, tally, past_meeting_id, winner, status, created_at')
+      .select('id, round, tally, past_meeting_id, winner, status, created_at, session_id')
       .eq('status', 'open')
       .eq('past_meeting_id', pastMeetingId)
       .order('created_at', { ascending: false })
@@ -102,7 +102,7 @@ export default function Voting({ onClose, onVoted }) {
       setLoading(true)
       const { data: p, error: pe } = await supabase
         .from('polls')
-        .select('id, round, tally, past_meeting_id, winner, status, created_at')
+        .select('id, round, tally, past_meeting_id, winner, status, created_at, session_id')
         .eq('status', 'open')
         .order('created_at', { ascending: false })
         .limit(1)
@@ -161,12 +161,12 @@ export default function Voting({ onClose, onVoted }) {
           bs = await fetchFullWaitlist(true);
         } else {
           // All completed rounds before this one (newest first)
-          const { data: prevRows, error: prevErr } = await supabase
+          const { data: prevRows, error: prevErr } = await pollSession(supabase
             .from('polls')
             .select('id, round, winner, tally, created_at')
             .eq('past_meeting_id', poll.past_meeting_id)
             .lt('round', round)
-            .eq('status', 'complete')
+            .eq('status', 'complete'), poll.session_id)
             .order('created_at', { ascending: false });
 
           if (prevErr) throw prevErr;
@@ -365,9 +365,11 @@ export default function Voting({ onClose, onVoted }) {
       return
     }
     // keep local state in sync if we were stale
-    if (!poll || poll.id !== latest.id) {
+    if (poll.id !== latest.id) {
       setPoll(latest)
       setRound(latest.round)
+      setMyVote(null)
+      return
     }
 
     setLoading(true)
@@ -443,11 +445,12 @@ export default function Voting({ onClose, onVoted }) {
         if (mErr) throw mErr;
 
         const eligible = Array.isArray(theMeet?.attendees) ? theMeet.attendees : [];
-        const uniqueVoters = [...new Set(votes.map(v => v.user_id))];
-        if (uniqueVoters.length !== eligible.length) return; // wait for others
+        const eligibleVotes = votes.filter(v => eligible.includes(v.user_id));
+        const uniqueVoters = new Set(eligibleVotes.map(v => v.user_id));
+        if (!eligible.length || !eligible.every(id => uniqueVoters.has(id))) return;
 
         // 4) Save THIS round's per-user tally (only if still open)
-        const tally = votes.reduce((acc, { user_id, book_id }) => {
+        const tally = eligibleVotes.reduce((acc, { user_id, book_id }) => {
           acc[user_id] = book_id;
           return acc;
         }, {});
@@ -475,6 +478,7 @@ export default function Voting({ onClose, onVoted }) {
   }, [myVote, poll, round]);
 
   useEffect(() => {
+    if (!poll) return
     const channel = supabase
       .channel('polls-open-watch')
       .on('postgres_changes', {
@@ -485,7 +489,7 @@ export default function Voting({ onClose, onVoted }) {
       }, async payload => {
         // whenever a poll changes for this meeting, pull the latest open one
         const latest = await fetchLatestOpenPoll(payload.new?.past_meeting_id || poll?.past_meeting_id)
-        if (latest && (!poll || poll.id !== latest.id)) {
+        if (latest && poll.id !== latest.id) {
           setPoll(latest)
           setRound(latest.round)
           setMyVote(null)
@@ -494,7 +498,7 @@ export default function Voting({ onClose, onVoted }) {
       .subscribe()
 
     return () => { supabase.removeChannel(channel) }
-  }, [poll?.past_meeting_id])
+  }, [poll])
 
   if (loading) return <VStack py={10}><Spinner size="lg"/></VStack>
   if (error) {

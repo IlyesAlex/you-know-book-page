@@ -1,6 +1,7 @@
 'use client'
 import React, { useState, useEffect } from 'react'
 import { Box, Grid, Image, Text, Flex, Badge } from '@chakra-ui/react'
+import { pollSession } from '../../api/polls'
 import { supabase } from '../../api/supabaseClient'
 
 const TIE_SENTINEL = 'all tie'
@@ -30,9 +31,6 @@ export default function PollResults({ pollId, tally, onComplete }) {
   const [prevTieCounts, setPrevTieCounts] = useState({}) // from previous consecutive all-tie rounds
   const [countsByBook, setCountsByBook] = useState({})   // prevTieCounts + current flips
 
-  // meta for fetching previous rounds
-  const [meta, setMeta] = useState({ past_meeting_id: null, round: null })
-
   // 1) load poll meta (past_meeting_id, round) and consecutive previous all-tie counts
   useEffect(() => {
     let cancelled = false
@@ -40,20 +38,19 @@ export default function PollResults({ pollId, tally, onComplete }) {
       // meta for this poll
       const { data: pollRow, error: metaErr } = await supabase
         .from('polls')
-        .select('past_meeting_id, round')
+        .select('past_meeting_id, round, session_id')
         .eq('id', pollId)
         .single()
       if (metaErr || !pollRow) return
       if (cancelled) return
-      setMeta(pollRow)
 
       // pull previous finished polls for this meeting, earlier rounds
-      const { data: prevPolls } = await supabase
+      const { data: prevPolls } = await pollSession(supabase
         .from('polls')
         .select('id, round, winner, tally, created_at, status')
         .eq('past_meeting_id', pollRow.past_meeting_id)
         .lt('round', pollRow.round)
-        .eq('status', 'complete')
+        .eq('status', 'complete'), pollRow.session_id)
 
       // keep newest row per round number
       const latestByRound = {}

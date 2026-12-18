@@ -154,11 +154,10 @@ export default function Dashboard() {
     setSelectedMember('')
   }
   const [showVoting, setShowVoting] = useState(false)
-  const [openPoll, setOpenPoll] = useState(false) 
+  const [latestPoll, setLatestPoll] = useState(null)
   const [showMeetingTime, setShowMeetingTime] = useState(false)
 
   const [openRoundId, setOpenRoundId] = useState(null)
-  const [latestWinnerId, setLatestWinnerId] = useState(null)
   const [winnerBook,       setWinnerBook]   = useState(null)
 
   useEffect(() => {
@@ -179,22 +178,10 @@ export default function Dashboard() {
   const parseNotes = (raw) =>
     (raw || []).map((item) => (typeof item === 'string' ? JSON.parse(item) : item))
 
-  // ---- new: do we have a poll started? ---- 
-    useEffect(() => { 
-      async function fetchOpenPoll() { 
-        const { data } = await supabase 
-          .from('polls') 
-          .select('id') 
-          .eq('status', 'open') 
-          .limit(1)
-          .maybeSingle() 
-        setOpenPoll(!!data) 
-      } 
-      fetchOpenPoll() 
-    }, [])
-
   // Fetch meetings (with is_active) and init currentIdx
   useEffect(() => {
+    let cancelled = false
+    let hadActiveMeeting
     async function fetchMeetings() {
       const { data, error } = await supabase
         .from('meetings')
@@ -203,13 +190,20 @@ export default function Dashboard() {
         )
         .order('date', { ascending: true })
         .order('time', { ascending: true })
-      if (error || !data.length) return
-      setMeetings(data)
-      const idx = data.findIndex((m) => m.is_active)
-      // if none active, start on the appended placeholder slot at index = data.length
-      setCurrentIdx(idx >= 0 ? idx : data.length)
+        .order('id', { ascending: true })
+      if (cancelled || error || !data.length) return
+      setMeetings(current => JSON.stringify(current) === JSON.stringify(data) ? current : data)
+      const idx = data.findIndex(m => m.is_active)
+      const hasActiveMeeting = idx >= 0
+      if (hadActiveMeeting !== hasActiveMeeting) setCurrentIdx(hasActiveMeeting ? idx : data.length)
+      hadActiveMeeting = hasActiveMeeting
     }
     fetchMeetings()
+    const timer = setInterval(fetchMeetings, 3000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
   }, [user])
 
   // Load details (questions, colors, attendees) when `meeting` changes
@@ -306,24 +300,31 @@ export default function Dashboard() {
     return () => { cancelled = true };
   }, [user, meeting]);
 
-  //Load winner
+  const lastMeeting = meetings.findLast(m => !m.is_active)
+  const currentPoll = latestPoll?.past_meeting_id === lastMeeting?.id ? latestPoll : null
+  const openPoll = currentPoll?.status === 'open'
+  const winner = currentPoll?.status === 'complete' ? currentPoll.winner : null
+  const latestWinnerId = winner === TIE_SENTINEL || winner === NEXT_ROUND_SENTINEL ? null : winner
+
   useEffect(() => {
-    async function loadLatestWinner() {
+    if (!lastMeeting?.id || !noActive) return
+    let cancelled = false
+    async function refreshPoll() {
       const { data, error } = await supabase
         .from('polls')
-        .select('winner, created_at')
-        .eq('status', 'complete')
-        .not('winner', 'is', null)
-        .not('winner', 'in', `("${TIE_SENTINEL}","${NEXT_ROUND_SENTINEL}")`)
+        .select('id, status, winner, past_meeting_id')
+        .eq('past_meeting_id', lastMeeting.id)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle()
-      if (!error && data?.winner) {
-        setLatestWinnerId(data.winner)
-      }
+      if (cancelled || error) return
+      setLatestPoll(data)
+      if (data?.status !== 'open') setShowVoting(false)
     }
-    loadLatestWinner()
-  }, [])
+    refreshPoll()
+    const timer = setInterval(refreshPoll, 3000)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [lastMeeting?.id, noActive])
 
   useEffect(() => {
     if (!latestWinnerId) {
@@ -332,7 +333,7 @@ export default function Dashboard() {
     }
     supabase
       .from('books')
-      .select('cover_url, title')
+      .select('id, cover_url, title')
       .eq('id', latestWinnerId)
       .single()
       .then(({ data, error }) => {
@@ -507,13 +508,6 @@ export default function Dashboard() {
 
 
   // derive the last meeting by date
-  const lastMeeting = useMemo(() => {
-    if (!meetings.length) return null;
-    return [...meetings]
-      .filter(m => !m.placeholder)                            // ignore placeholder if you appended one
-      .sort((a, b) => new Date(b.date) - new Date(a.date))[0]; // newest first
-  }, [meetings]);
-
   // pull out its attendees array
   const lastAttendees = lastMeeting?.attendees || [];
 
@@ -614,7 +608,7 @@ export default function Dashboard() {
   )
 
   // Voting component
-  if (showVoting) {
+  if (showVoting && noActive && openPoll && lastAttendees.includes(user.id)) {
     return (
       <Box position="relative" minH="100vh" p="6">
         <Voting onClose={() => setShowVoting(false)} />
@@ -714,7 +708,7 @@ export default function Dashboard() {
                 ) : (
                   <Text>Nincs még könyv kiválasztva.</Text>
                 )
-              ) : latestWinnerId && winnerBook ? (
+              ) : latestWinnerId && winnerBook?.id === latestWinnerId ? (
                 // no poll open, but we have a winner → show its cover
                 <VStack spacing={2}>
                   <Image
