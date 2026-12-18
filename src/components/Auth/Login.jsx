@@ -30,7 +30,7 @@ export default function Login() {
     const url = window.location.href
     if (url.includes('access_token') || url.includes('refresh_token')) {
       supabase.auth
-        .getSessionFromUrl({ storeSession: true })
+        .getSession()
         .then(({ error }) => {
           if (error) {
             console.error('Auth redirect error:', error.message)

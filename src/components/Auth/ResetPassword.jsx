@@ -22,23 +22,19 @@ export default function ResetPassword() {
   const navigate = useNavigate()
 
   useEffect(() => {
+    let active = true
     const run = async () => {
-      const params = new URLSearchParams(window.location.search)
-      const code = params.get('code')
-
-      if (code) {
-        const { error } = await supabase.auth.exchangeCodeForSession(code)
-        if (error) return setError('Lejárt vagy érvénytelen link.')
-        setReady(true)
-        return
-      }
-
-      const { data: { session } } = await supabase.auth.getSession()
-      if (!session) setError('Lejárt vagy érvénytelen link.')
+      // URL detection already consumes the recovery callback during SDK startup.
+      const { data: { session }, error } = await supabase.auth.getSession()
+      if (!active) return
+      const callbackFailed = [window.location.search, window.location.hash]
+        .some(part => new URLSearchParams(part.slice(1)).has('error'))
+      if (error || callbackFailed || !session) setError('Lejárt vagy érvénytelen link.')
       else setReady(true)
     }
 
     run()
+    return () => { active = false }
   }, [])
 
 
